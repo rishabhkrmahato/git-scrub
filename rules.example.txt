@@ -1,0 +1,11 @@
+# git-scrub replacement rules (optional — git-scrub.ps1 can also build rules.txt interactively!)
+# Copy to rules.txt (gitignored) if you prefer editing a file manually.
+#
+# Supported formats (git-filter-repo syntax):
+#   regex:(?i)old-username==>REDACTED
+#   literal:ExactCaseSecret==>REDACTED
+#   https://example.com/old-url==>https://example.com/removed
+#
+# Lines starting with # and blank lines are ignored.
+
+regex:(?i)example-username==>REDACTED

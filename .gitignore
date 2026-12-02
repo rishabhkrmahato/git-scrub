@@ -1,0 +1,3 @@
+# Never commit real scrub rules (they contain the exact strings you are erasing!)
+rules.txt
+*.local.txt
