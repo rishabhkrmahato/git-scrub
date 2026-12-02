@@ -66,6 +66,13 @@ Rewriting Git history by hand is easy to mess up. `git-scrub` wraps `git-filter-
    ```
    *(Replace `main` with your default branch name if different.)*
 
+> **Optional (full local disk cleanup):** Git keeps old pre-scrub objects in your local reflog for ~30–90 days, and any *unpushed* local tags won't be overwritten by `fetch --tags`. To purge them locally too (close GitHub Desktop / VS Code first to avoid Windows folder locks):
+   > ```powershell
+   > git tag                              # check for any unpushed local tags; delete with: git tag -d <tag>
+   > git reflog expire --expire=now --all
+   > git gc --prune=now
+   > ```
+
 ---
 
 ## Manual `rules.txt` Format (Optional)
