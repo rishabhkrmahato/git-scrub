@@ -1,8 +1,12 @@
-# git-scrub replacement rules (optional — git-scrub.ps1 can also build rules.txt interactively!)
+# git-scrub replacement rules (optional -- git-scrub.ps1 can also build rules.txt interactively!)
 # Copy to rules.txt (gitignored) if you prefer editing a file manually.
+# Test safely without pushing:
+#   powershell -ExecutionPolicy Bypass -File .\git-scrub.ps1 -RepoUrl owner/repo -DryRun
 #
 # Supported formats (git-filter-repo syntax):
 #   regex:(?i)old-username==>REDACTED
+#   regex:(?i)secret==>                      # empty right-hand side deletes the match completely
+#   regex:(?i)C:\\Users\\old==>C:\\Users\\REDACTED   # escape backslashes as \\ inside regex: replacements
 #   literal:ExactCaseSecret==>REDACTED
 #   https://example.com/old-url==>https://example.com/removed
 #
