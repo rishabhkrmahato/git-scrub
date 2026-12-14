@@ -27,4 +27,4 @@ None (uses local Git Credential Manager interactively; target scrub strings live
 
 ## Next Up (Queue)
 
-- Review diff via `exportdiff -AI`, commit, and push when ready.
+- Review diff via `xdf -AI`, commit, and push when ready.
