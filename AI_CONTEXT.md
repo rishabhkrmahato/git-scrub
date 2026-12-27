@@ -18,7 +18,7 @@ None (uses local Git Credential Manager interactively; target scrub strings live
 
 ## Current State & Quirks
 
-- **HEAD:** `06db580` (`chore: add AI_CONTEXT.md`); working tree holds uncommitted Phase 1 + Phase 2 upgrades.
+- **HEAD:** `fdd9fa6` (Phase 1 + Phase 2 upgrades shipped on `main`).
 - **PS 5.1 Safety (`Invoke-Native`):** Captures native `2>&1` under temporary `$ErrorActionPreference = "Continue"` so PS 5.1 never throws terminating `RemoteException` on benign `git` stderr; `Add-PythonScriptsToPath` checks exact `PATH` segments.
 - **Windows BOM & ASCII Guard:** `git-scrub.ps1` is strictly 7-bit ASCII (runtime box-drawing via `[char]0x250C`..`0x2502`); generated rule/helper files write UTF-8 without BOM (`UTF8Encoding($false)`).
 - **Multi-Branch & Empty-Repo Guard:** Verifies `HEAD` exists (`git rev-parse --verify HEAD`), enumerates `refs/remotes/origin`, creates `--track` local branches when scrubbing all branches, and snapshots `refs/heads/*` + `refs/tags/*` before/after `git-filter-repo` to detect 0-ref no-ops (`NO CHANGES`).
@@ -27,4 +27,9 @@ None (uses local Git Credential Manager interactively; target scrub strings live
 
 ## Next Up (Queue)
 
-- Review diff via `xdf -AI`, commit, and push when ready.
+- None queued.
+
+## Licensing & Headers
+
+- **License:** MIT (`LICENSE` at root, `Copyright (c) 2026 Rishabh Kumar Mahato`). No vendored/font carve-outs.
+- **Headers:** Every new first-party source file (`.ps1`) must carry the 7-bit ASCII 2-line `SPDX-License-Identifier: MIT` + `Copyright (c) 2026 Rishabh Kumar Mahato (rishabhkrm) | https://github.com/rishabhkrmahato/git-scrub` header (UTF-8 no-BOM LF; keep `git-scrub.ps1` 100% 7-bit ASCII).

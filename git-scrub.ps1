@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Rishabh Kumar Mahato (rishabhkrm) | https://github.com/rishabhkrmahato/git-scrub
 <#
 .SYNOPSIS
     Safe, interactive Git history scrubber for Windows powered by git-filter-repo.
