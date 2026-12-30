@@ -7,7 +7,9 @@
 #   regex:(?i)old-username==>REDACTED
 #   regex:(?i)secret==>                      # empty right-hand side deletes the match completely
 #   regex:(?i)C:\\Users\\old==>C:\\Users\\REDACTED   # escape backslashes as \\ inside regex: replacements
-#   glob:secret_token_*==>REDACTED
+#   regex:(?m)^SECRET=.*$==>SECRET=REDACTED        # prefix (?m) when using ^ / $ line anchors in regex:
+#   glob:secret_token_*==>REDACTED                 # CAUTION: '*' matches to end of line (can eat quotes/braces)
+#   regex:secret_token_[A-Za-z0-9_]+==>REDACTED    # safer alternative for redacting a single token
 #   literal:ExactCaseSecret==>REDACTED
 #   https://example.com/old-url==>https://example.com/removed
 #

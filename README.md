@@ -35,8 +35,8 @@ Remote Repo ─▶ %TEMP% Bare Clone ─▶ Rewrite & Streaming Python Verify �
 * **True branch & tag isolation:** Reads branches directly from `refs/heads` (and resolves default branch via `symbolic-ref HEAD`). When choosing `[2] Default branch only`, other local branches and unmerged tags are pruned inside the disposable `%TEMP%` clone only — never on the remote.
 * **Live progress & interactive auth pass-through:** Runs `git clone`, `git filter-repo`, and `git push` directly against the console so native `--progress` bars and SSH / Git Credential Manager prompts work smoothly.
 * **Dry-run mode (`-DryRun`):** Runs the complete bare clone, rewrite, and 4-surface streaming Python verification without modifying anything on remote or prompting to wipe `rules.txt`.
-* **O(1)-RAM streaming Python verification:** Mode `[1]` streams commit messages, identities, object filenames, and tags via `Popen` and scans unique blobs via `git cat-file --batch` (1 MiB chunks with 4 KiB overlap for blobs > 2 MiB) across `regex:`, `glob:`, `literal:`, and plain rules; Mode `[2]` verifies history removal per path with literal/glob parity.
-* **Auto-skip & hard `PUSH` gate:** Automatically skips pushing when 0 refs changed (`NO CHANGES`), requires exact `FORCE-PUSH` with a red warning if `LEAKS FOUND`, requires exact `PUSH` otherwise, omits `--tags` when 0 tags exist, protects tracked rule files (`git -C <dir> ls-files`), and only prompts to clear `rules.txt` after a successful, non-dry-run push.
+* **O(1)-RAM streaming Python verification:** Mode `[1]` streams commit messages, identities, filenames (`log --all -m --name-only`, catching duplicate-content paths), and tags (names, tagger names/emails, and annotated messages) via `Popen`, and scans unique blobs via `git cat-file --batch` (1 MiB chunks with 4 KiB overlap for blobs > 2 MiB) across `regex:`, `glob:` (including `*`, `?`, `[0-9]`, `[!a-z]`), `literal:`, and plain rules; Mode `[2]` verifies history removal per path with literal/glob parity.
+* **Auto-skip & hard `PUSH` gate:** Automatically skips pushing when 0 refs changed (`NO CHANGES`), warns if pushing default-branch-only scope, requires exact `FORCE-PUSH` with a red warning if `LEAKS FOUND`, requires exact `PUSH` otherwise, pushes explicit refspecs (`refs/heads/*:refs/heads/*` + `refs/tags/*:refs/tags/* --force`, never combining `--all` and `--tags`), protects tracked rule files (`git -C <dir> ls-files`), and only prompts to clear `rules.txt` after a successful, non-dry-run push.
 
 ---
 
@@ -72,7 +72,7 @@ Remote Repo ─▶ %TEMP% Bare Clone ─▶ Rewrite & Streaming Python Verify �
   [ OK ] 0 matches in blobs and commit messages
   [ OK ] 0 matches in author/committer identities
   [ OK ] 0 matches in object filenames
-  [ OK ] 0 matches in tag names and annotated tag messages
+  [ OK ] 0 matches in tag names, taggers, and annotated tag messages
 
 [5/5] PUSH GATE ──────────────────────────────────────────────────────
 
@@ -194,6 +194,10 @@ literal:ExactCaseToken==>REDACTED
 https://example.com/private-link==>https://example.com/removed
 ```
 
+> **Rule Tips:**
+> - `glob:` wildcards like `glob:secret_token_*` match **to the end of the line** (which can swallow closing quotes or braces). For a single token, prefer `regex:secret_token_[A-Za-z0-9_]+==>REDACTED`.
+> - When using `^` or `$` line anchors inside `regex:` rules, prefix the pattern with `(?m)` (e.g. `regex:(?m)^SECRET=.*$==>SECRET=REDACTED`) so `git-filter-repo` matches per line.
+
 If `rules.txt` is missing or has no active rules, `git-scrub.ps1` launches the Interactive Rule Builder automatically.
 
 ---
@@ -205,7 +209,7 @@ If `rules.txt` is missing or has no active rules, `git-scrub.ps1` launches the I
 | **File contents (blobs)** across all commits | Scrubbed | File removed | Mode `[1]` rewrites matching text in every historical revision |
 | **Commit messages** | Scrubbed | Rebuilt | Applied via `--replace-message` |
 | **Specific files / folders** | Contents only | Erased | Mode `[2]` strips matching paths via `--invert-paths` |
-| **Tags & annotated tag messages** | Scrubbed | Rewritten | Force-pushed with `--tags --force`; verified by Python stream 4 |
+| **Tags & annotated tag messages** | Scrubbed | Rewritten | Force-pushed via explicit `refs/tags/*:refs/tags/* --force`; Python stream 4 verifies tag names, tagger names/emails, and annotated messages |
 | **Filenames / object paths** | Flagged only | Erased | `--replace-text` does not rename files; Python verifier alerts if a filename matches |
 | **Author / committer names & emails** | Flagged only | Preserved | Python verifier flags remaining identity matches; requires `--mailmap` / author rewrite |
 | **Third-party forks, caches & exposed keys** | Not affected | Not affected | **Always revoke and rotate** any real API token, password, or private key immediately |

@@ -685,6 +685,47 @@ def read_exact(stream, n):
         remaining -= len(chunk)
     return b"".join(chunks)
 
+def glob_to_regex(pat):
+    i = 0
+    n = len(pat)
+    out = []
+    while i < n:
+        c = pat[i]
+        if c == "*":
+            out.append(r"[^\n]*")
+            i += 1
+        elif c == "?":
+            out.append(r"[^\n]")
+            i += 1
+        elif c == "[":
+            j = i + 1
+            if j < n and pat[j] == "!":
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(r"\[")
+                i += 1
+            else:
+                stuff = pat[i + 1 : j]
+                neg = stuff.startswith("!")
+                if neg:
+                    stuff = stuff[1:]
+                stuff = stuff.replace("\\", "\\\\")
+                if stuff.startswith("^"):
+                    stuff = "\\" + stuff
+                elif stuff.startswith("]"):
+                    stuff = "\\]" + stuff[1:]
+                stuff = stuff.replace("[", r"\[")
+                out.append(f"[^{stuff}]" if neg else f"[{stuff}]")
+                i = j + 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return "".join(out)
+
 def load_rules(path):
     rules = []
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -709,8 +750,11 @@ def load_rules(path):
                 if not pat_str:
                     continue
                 kind = "glob"
-                rx_str = re.escape(pat_str).replace(r"\*", r"[^\n]*").replace(r"\?", ".")
-                compiled = re.compile(rx_str, re.MULTILINE)
+                rx_str = glob_to_regex(pat_str)
+                try:
+                    compiled = re.compile(rx_str, re.MULTILINE)
+                except re.error as exc:
+                    raise ValueError(f"Invalid glob in rule #{idx}: {exc}")
             elif lhs.startswith("literal:"):
                 lit = lhs[8:]
                 if not lit:
@@ -781,9 +825,33 @@ def main():
                     if pat.search(fval):
                         add_hit("identities", r_idx, kind, f"commit {sha} ({fname})", surface_counts)
 
-        # Pass 1: Stream rev-list objects -> check Surface 3 (filenames) inline & collect unique SHAs
-        sha_paths = {}
+        # Surface 3: Filenames across full commit history (catches duplicate-content paths)
         seen_paths = set()
+        proc = subprocess.Popen(
+            ["git", "-c", "core.quotePath=false", "log", "--all", "-m", "--name-only", "--format="],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        err_t, err_chunks = start_stderr_drain(proc.stderr)
+        try:
+            for raw_line in proc.stdout:
+                obj_path = raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace")
+                if not obj_path or obj_path in seen_paths:
+                    continue
+                seen_paths.add(obj_path)
+                for r_idx, kind, pat in rules:
+                    if pat.search(obj_path):
+                        add_hit("filenames", r_idx, kind, obj_path, surface_counts)
+        finally:
+            proc.stdout.close()
+            rc = proc.wait()
+            err_t.join()
+        if rc != 0:
+            err_text = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git log filenames failed: {err_text}")
+
+        # Pass 1: Stream rev-list objects -> collect unique object SHAs & sample path for Pass 2
+        sha_paths = {}
         with open(shas_path, "w", encoding="ascii", newline="\n") as sha_fh:
             proc = subprocess.Popen(
                 ["git", "-c", "core.quotePath=false", "rev-list", "--all", "--objects"],
@@ -800,11 +868,6 @@ def main():
                         sha, obj_path = line.split(" ", 1)
                     else:
                         sha, obj_path = line, ""
-                    if obj_path and obj_path not in seen_paths:
-                        seen_paths.add(obj_path)
-                        for r_idx, kind, pat in rules:
-                            if pat.search(obj_path):
-                                add_hit("filenames", r_idx, kind, obj_path, surface_counts)
                     if sha and sha not in sha_paths:
                         sha_paths[sha] = obj_path
                         sha_fh.write(sha + "\n")
@@ -885,21 +948,27 @@ def main():
                 err_text = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
                 raise RuntimeError(f"git cat-file --batch failed: {err_text}")
 
-        # Stream 4: Tags (tag names + annotated tag messages)
+        # Stream 4: Tags (tag names + tagger identities + annotated tag messages)
         for rec in iter_nul_records(
-            ["for-each-ref", "--format=%(refname:short)%01%(objecttype)%01%(contents)%00", "refs/tags"],
+            ["for-each-ref", "--format=%(refname:short)%01%(objecttype)%01%(taggername)%01%(taggeremail)%01%(contents)%00", "refs/tags"],
             "git for-each-ref tags",
         ):
-            parts = rec.split("\x01", 2)
-            if len(parts) != 3:
+            parts = rec.split("\x01", 4)
+            if len(parts) != 5:
                 continue
             tag_name = parts[0].lstrip("\r\n")
-            tag_body = parts[2]
+            tagger_name = parts[2]
+            tagger_email = parts[3]
+            tag_body = parts[4]
             if not tag_name:
                 continue
             for r_idx, kind, pat in rules:
                 if pat.search(tag_name):
                     add_hit("tags", r_idx, kind, f"tag name '{tag_name}'", surface_counts)
+                if tagger_name and pat.search(tagger_name):
+                    add_hit("tags", r_idx, kind, f"tag '{tag_name}' (tagger name)", surface_counts)
+                if tagger_email and pat.search(tagger_email):
+                    add_hit("tags", r_idx, kind, f"tag '{tag_name}' (tagger email)", surface_counts)
                 if tag_body.strip() and pat.search(tag_body):
                     add_hit("tags", r_idx, kind, f"tag '{tag_name}'", surface_counts)
     except Exception as exc:
@@ -914,7 +983,7 @@ def main():
     if surface_counts.get("filenames", 0) == 0:
         print("OK|filenames|0 matches in object filenames")
     if surface_counts.get("tags", 0) == 0:
-        print("OK|tags|0 matches in tag names and annotated tag messages")
+        print("OK|tags|0 matches in tag names, taggers, and annotated tag messages")
 
     for h in hits:
         print(h)
@@ -1438,12 +1507,12 @@ try {
             $pushArgs.Add("push")
             $pushArgs.Add("origin")
             if ($ScrubAllBranches) {
-                $pushArgs.Add("--all")
+                $pushArgs.Add("refs/heads/*:refs/heads/*")
             } else {
-                $pushArgs.Add($Branch)
+                $pushArgs.Add("refs/heads/${Branch}:refs/heads/${Branch}")
             }
             if ($afterTagCount -gt 0) {
-                $pushArgs.Add("--tags")
+                $pushArgs.Add("refs/tags/*:refs/tags/*")
             }
             $pushArgs.Add("--force")
             $pushCmdPreview = "git " + ($pushArgs -join " ")
@@ -1454,6 +1523,11 @@ try {
                 Write-Host ""
                 Write-Err "WARNING: Verification detected remaining leaks in the rewritten history!"
                 Write-Err "Pushing now will leave those matches on remote (review [FAIL] entries above)."
+            }
+
+            if ($SelectedDefaultOnly) {
+                Write-Host ""
+                Write-Warn "Default-branch-only scope: other remote branches and unmerged tags are NOT modified and may still contain old data."
             }
 
             Write-Host ""
