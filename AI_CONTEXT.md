@@ -1,16 +1,16 @@
 # Project: git-scrub
 
-**Goal:** Safe, interactive Windows PowerShell wrapper around `git-filter-repo` for redacting text across commits/tags or permanently erasing committed paths inside an isolated temporary clone. Runs locally on Windows via PowerShell 5.1+ or PowerShell 7+.
+**Goal:** Safe, scale-safe, interactive Windows PowerShell wrapper around `git-filter-repo` for redacting text across commits/tags or permanently erasing committed paths inside an isolated bare temporary clone. Runs locally on Windows via PowerShell 5.1+ or PowerShell 7+.
 
 **Stack & Build:** Windows PowerShell 5.1 & PowerShell 7+ (`git-scrub.ps1`), Git for Windows, Python 3, `git-filter-repo`. No CI/CD or build step.
 
 ## Key Files
 
-- `git-scrub.ps1` — Pure 7-bit ASCII (UTF-8 no BOM) dual-compatible CLI: `-RepoUrl`, `-RulesFile`, `-DryRun`, `-Help`/`-h`/`/?`, `Invoke-Native` wrapper, hi-tech box/rail UI + `Write-SummaryCard`, Mode `[1]` text/msg/tag rewrite with 4-surface Python verifier, Mode `[2]` path normalization + pre-check + `--invert-paths`, multi-branch scope, and protected cleanup.
-- `banner.svg` — Self-contained `1200x260` dark terminal billboard header (no external URLs/scripts/webfonts) for GitHub light & dark themes.
-- `rules.example.txt` — Tracked template showing `regex:`, `literal:`, blank-deletion (`==>`), `\\` escaping, and `-DryRun` usage.
+- `git-scrub.ps1` — Pure 7-bit ASCII (UTF-8 no BOM, LF) dual-compatible CLI: `-RepoUrl`, `-RulesFile`, `-DryRun`, `-Help`/`-h`/`/?`, `Invoke-Native` + `Invoke-NativeLive`, `Test-RegexRules`, bare temp clone + branch/tag isolation, box/rail UI + `Write-SummaryCard`, Mode `[1]` text/msg/tag rewrite with O(1)-RAM streaming 4-surface Python verifier (`glob:`/`regex:`/`literal:`/plain), Mode `[2]` glob/literal path parity, and guarded cleanup.
+- `banner-dark.svg` / `banner-light.svg` — Self-contained `1200x260` obsidian/alabaster + brass animated typing banners (`git-scrub` <-> `scrub-git :)`, 12s CSS `@keyframes` on fixed `32px` pitch, no scripts/external URLs/`foreignObject`, `prefers-reduced-motion` fallback) switched via `<picture>` in `README.md`.
+- `rules.example.txt` — Tracked template showing `regex:`, `glob:`, `literal:`, blank-deletion (`==>`), `\\` escaping, and `-DryRun` usage.
 - `.gitignore` — Excludes `rules.txt` and `*.local.txt` so target scrub strings are never committed.
-- `README.md` / `.gitattributes` / `LICENSE` — CLI reference, safety pipeline, scrubbing matrix, single/multi-branch sync commands, auth & `GH006` troubleshooting, and MIT license.
+- `README.md` / `.gitattributes` / `LICENSE` — Mode guide, safety pipeline, team/complex repo notes (`refs/pull/*`, GPG, rotation), CLI reference, local sync warning, auth & `GH006` troubleshooting, and MIT license.
 
 ## Env / Secrets (Names Only)
 
@@ -18,12 +18,13 @@ None (uses local Git Credential Manager interactively; target scrub strings live
 
 ## Current State & Quirks
 
-- **HEAD:** `fdd9fa6` (Phase 1 + Phase 2 upgrades shipped on `main`).
-- **PS 5.1 Safety (`Invoke-Native`):** Captures native `2>&1` under temporary `$ErrorActionPreference = "Continue"` so PS 5.1 never throws terminating `RemoteException` on benign `git` stderr; `Add-PythonScriptsToPath` checks exact `PATH` segments.
+- **HEAD:** `7905001` (with uncommitted scale-safety, bare clone, streaming verifier, and dual animated brass banner upgrade pass).
+- **PS 5.1 Safety (`Invoke-Native` / `Invoke-NativeLive`):** `Invoke-Native` captures quiet metadata `2>&1` under temporary `$ErrorActionPreference = "Continue"`; `Invoke-NativeLive` runs `git clone`, `git filter-repo`, and `git push` directly on the live console to preserve `--progress` bars and interactive SSH/GCM prompts without hanging or `RemoteException`.
 - **Windows BOM & ASCII Guard:** `git-scrub.ps1` is strictly 7-bit ASCII (runtime box-drawing via `[char]0x250C`..`0x2502`); generated rule/helper files write UTF-8 without BOM (`UTF8Encoding($false)`).
-- **Multi-Branch & Empty-Repo Guard:** Verifies `HEAD` exists (`git rev-parse --verify HEAD`), enumerates `refs/remotes/origin`, creates `--track` local branches when scrubbing all branches, and snapshots `refs/heads/*` + `refs/tags/*` before/after `git-filter-repo` to detect 0-ref no-ops (`NO CHANGES`).
-- **4-Surface Python Verifier (Mode `[1]`):** Parses exact `rules-clean.txt` syntax (`regex:`, `literal:`, plain, with/without `==>`, skipping empty patterns) and scans (1) blob diffs & commit messages, (2) author/committer names & emails, (3) `git rev-list --all --objects` filenames, and (4) `refs/tags` tag names & annotated tag messages; exits `0` (clean), `2` (hits), or `1` (error, treated as `[FAIL]`).
-- **Safety Brakes & Protected Wipe:** Clones into `%TEMP%\git-scrub-<stamp>\repo`, clears read-only `.git` attributes on retry in `finally`, deletes `rules-clean.txt` before `%TEMP%` removal, checks `Test-TrackedRulesFile` (`git -C $ScriptDir ls-files --error-unmatch`) before interactive overwrite and post-scrub wipe (protecting `rules.example.txt`), skips push under `-DryRun`, and requires exact `PUSH` otherwise.
+- **Early Guards & Bare Clone Isolation:** Rejects local paths (`drive:\`, `\\`, `./`, `../`, `file://`) before `Normalize-RepoUrl`; clones `--bare --progress` with `core.longpaths=true` into `%TEMP%\git-scrub-<stamp>\repo.git`; resolves default branch via `symbolic-ref --short HEAD` (fallback: first `refs/heads` entry); reads branches directly from `refs/heads`; caps `$ScopeSummary` display at 4 names; when `[2] Default branch only` is selected, prunes other `refs/heads/*` and unmerged `refs/tags/*` (`git tag --merged $Branch`) inside the temp clone only.
+- **Mode `[2]` Glob/Literal Parity:** Classifies `*`/`?` as globs (`--path-glob`, raw pathspec) and keeps everything else including `[id]` routes literal (`--path`, `:(literal)$p`), with `core.quotePath=false` and `rev-list --all --objects` typo lookup.
+- **O(1)-RAM Streaming Python Verifier & Early Regex Check:** `Test-RegexRules` validates `regex:` rules via Python `re.compile(..., re.MULTILINE)` in `Build-RulesInteractive` and `[3/5]` before rewrite. `Invoke-PythonVerify` adds `glob:` rule translation, streams commit messages/identities/tags via chunked `Popen` `\x00` reader (with stderr drain threads), checks filenames in Pass 1 (`rev-list --all --objects` writing deduplicated `shas.txt`), and scans blobs in Pass 2 (`cat-file --batch` with `stdin=shas.txt` to avoid Windows pipe deadlock; full decode `<= 2 MiB`, 1 MiB + 4 KiB overlap streaming `> 2 MiB`).
+- **Push Gate & Protected Wipe:** Auto-skips push on 0 changed refs (`NO CHANGES`); requires exact `FORCE-PUSH` with red warning on `LEAKS FOUND`, `PUSH` otherwise; omits `--tags` when 0 tags exist; prints `GH006`/GCM hints on push failure; `Test-TrackedRulesFile` runs `git -C $parent ls-files --error-unmatch -- $leaf` across any repo; `finally` prompts to clear `$RulesFile` only when `$Mode1Ran -and $PushSucceeded -and (-not $DryRun) -and ($ScriptExitCode -eq 0)`.
 
 ## Next Up (Queue)
 

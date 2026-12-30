@@ -253,6 +253,21 @@ function Invoke-Native {
     }
 }
 
+function Invoke-NativeLive {
+    param(
+        [Parameter(Mandatory = $true)][string]$Exe,
+        [string[]]$ArgList = @()
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Exe @ArgList | Out-Host
+        return [int]$LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Find-PythonCmd {
     foreach ($cmd in @("python", "py", "python3")) {
         if (Get-Command $cmd -ErrorAction SilentlyContinue) {
@@ -335,7 +350,7 @@ function Ensure-Prerequisites {
     if (-not (Test-FilterRepo)) {
         Write-Warn "git-filter-repo is not installed yet."
         $ans = Read-Host "  Install git-filter-repo now via '$py -m pip install --user git-filter-repo'? (Y/N)"
-        if ($ans -notmatch "^[Yy]$") {
+        if (-not ($ans -match "^[Yy]$")) {
             throw "Cannot continue without git-filter-repo."
         }
         $pipRes = Invoke-Native $py @("-m", "pip", "install", "--user", "--upgrade", "git-filter-repo")
@@ -389,12 +404,10 @@ function Normalize-RepoUrl([string]$Raw) {
 
 function Parse-RuleLines([string]$Path) {
     $cleanLines = New-Object System.Collections.Generic.List[string]
-    $verifyTerms = New-Object System.Collections.Generic.List[object]
 
     if (-not (Test-Path -LiteralPath $Path)) {
         return [PSCustomObject]@{
-            CleanLines  = $cleanLines
-            VerifyTerms = $verifyTerms
+            CleanLines = $cleanLines
         }
     }
 
@@ -406,26 +419,71 @@ function Parse-RuleLines([string]$Path) {
         if ($line.TrimStart().StartsWith("#")) { continue }
 
         $cleanLines.Add($line)
-
-        $lhs = if ($line -match '^(.*?)==>') { $Matches[1] } else { $line }
-        if ($lhs.StartsWith("regex:")) {
-            $rawPat = $lhs.Substring(6)
-            $verifyTerms.Add([PSCustomObject]@{ Kind = "regex"; Term = $rawPat; Label = $rawPat })
-        } elseif ($lhs.StartsWith("literal:")) {
-            $lit = $lhs.Substring(8)
-            $verifyTerms.Add([PSCustomObject]@{ Kind = "literal"; Term = $lit; Label = $lit })
-        } else {
-            $verifyTerms.Add([PSCustomObject]@{ Kind = "literal"; Term = $lhs; Label = $lhs })
-        }
     }
 
     return [PSCustomObject]@{
-        CleanLines  = $cleanLines
-        VerifyTerms = $verifyTerms
+        CleanLines = $cleanLines
     }
 }
 
-function Build-RulesInteractive([string]$TargetPath, [string]$Label) {
+function Test-RegexRules([string]$PyCmd, [string]$TempDir, [string[]]$RuleLines) {
+    if (-not $RuleLines -or $RuleLines.Count -eq 0) {
+        return [PSCustomObject]@{ Ok = $true; Error = "" }
+    }
+
+    $pySource = @'
+import re
+import sys
+
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+errors = []
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+    for idx, raw in enumerate(fh, start=1):
+        line = raw.rstrip("\r\n")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        lhs = line.split("==>", 1)[0] if "==>" in line else line
+        if lhs.startswith("regex:"):
+            pat_str = lhs[6:]
+            if not pat_str:
+                continue
+            try:
+                re.compile(pat_str, re.MULTILINE)
+            except re.error as exc:
+                errors.append(f"Invalid regex in rule #{idx}: {exc}")
+
+if errors:
+    print("\n".join(errors), file=sys.stderr)
+    sys.exit(1)
+'@
+
+    $checkScript = Join-Path $TempDir "check-regex.py"
+    $checkRules = Join-Path $TempDir "check-rules.txt"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($checkScript, $pySource, $utf8NoBom)
+    [System.IO.File]::WriteAllText($checkRules, ($RuleLines -join "`n") + "`n", $utf8NoBom)
+    try {
+        $res = Invoke-Native $PyCmd @($checkScript, $checkRules)
+        if ($res.ExitCode -ne 0) {
+            return [PSCustomObject]@{
+                Ok    = $false
+                Error = $res.Text.Trim()
+            }
+        }
+        return [PSCustomObject]@{ Ok = $true; Error = "" }
+    } finally {
+        if (Test-Path -LiteralPath $checkScript) {
+            Remove-Item -LiteralPath $checkScript -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $checkRules) {
+            Remove-Item -LiteralPath $checkRules -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Build-RulesInteractive([string]$TargetPath, [string]$Label, [string]$PyCmd, [string]$TempDir) {
     Write-Info "Interactive Rule Builder -> saving to $Label"
     Write-Hint "Add strings, usernames, or URLs to redact. Press Enter on a blank line when done."
 
@@ -475,6 +533,12 @@ function Build-RulesInteractive([string]$TargetPath, [string]$Label) {
         } elseif ($matchType -eq "3") {
             Write-Hint "Python backreferences (\1, \g<1>) apply; escape literal '\' as '\\'."
             $ruleLine = "regex:$find==>$repl"
+            $rxCheck = Test-RegexRules $PyCmd $TempDir @($ruleLine)
+            if (-not $rxCheck.Ok) {
+                Write-Err "Invalid Python regex: $($rxCheck.Error)"
+                Write-Warn "Please re-enter rule #$idx."
+                continue
+            }
         } else {
             $escaped = [regex]::Escape($find)
             $safeRepl = $repl.Replace("\", "\\")
@@ -499,7 +563,15 @@ function Test-TrackedRulesFile([string]$Path) {
     if (-not (Get-Command "git" -ErrorAction SilentlyContinue)) {
         return $false
     }
-    $res = Invoke-Native "git" @("-C", $ScriptDir, "ls-files", "--error-unmatch", "--", $Path)
+    $parent = Split-Path -Parent $Path
+    $leaf = Split-Path -Leaf $Path
+    if ([string]::IsNullOrWhiteSpace($parent) -or [string]::IsNullOrWhiteSpace($leaf)) {
+        return $false
+    }
+    if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+        return $false
+    }
+    $res = Invoke-Native "git" @("-C", $parent, "ls-files", "--error-unmatch", "--", $leaf)
     return ($res.ExitCode -eq 0)
 }
 
@@ -541,22 +613,77 @@ function Invoke-PythonVerify([string]$PyCmd, [string]$RulesPath, [string]$TempDi
 import re
 import subprocess
 import sys
+import threading
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-def run_git(args):
-    proc = subprocess.run(
+TWO_MIB = 2 * 1024 * 1024
+ONE_MIB = 1024 * 1024
+OVERLAP = 4096
+
+def start_stderr_drain(pipe, limit=65536):
+    chunks = []
+    total = [0]
+
+    def _drain():
+        try:
+            while True:
+                data = pipe.read(8192)
+                if not data:
+                    break
+                if total[0] < limit:
+                    chunks.append(data[: limit - total[0]])
+                    total[0] += len(chunks[-1])
+        finally:
+            pipe.close()
+
+    t = threading.Thread(target=_drain, daemon=True)
+    t.start()
+    return t, chunks
+
+def iter_nul_records(args, err_label):
+    proc = subprocess.Popen(
         ["git"] + args,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        check=False,
     )
-    out = proc.stdout.decode("utf-8", errors="replace")
-    err = proc.stderr.decode("utf-8", errors="replace")
-    return proc.returncode, out, err
+    err_t, err_chunks = start_stderr_drain(proc.stderr)
+    buf = b""
+    try:
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            buf += chunk
+            if b"\x00" in buf:
+                parts = buf.split(b"\x00")
+                buf = parts.pop()
+                for rec in parts:
+                    if rec:
+                        yield rec.decode("utf-8", errors="replace")
+        if buf:
+            yield buf.decode("utf-8", errors="replace")
+    finally:
+        proc.stdout.close()
+        rc = proc.wait()
+        err_t.join()
+    if rc != 0:
+        err_text = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"{err_label} failed: {err_text}")
+
+def read_exact(stream, n):
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise RuntimeError("Unexpected EOF from git cat-file --batch")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 def load_rules(path):
     rules = []
@@ -577,6 +704,13 @@ def load_rules(path):
                     compiled = re.compile(pat_str, re.MULTILINE)
                 except re.error as exc:
                     raise ValueError(f"Invalid regex in rule #{idx}: {exc}")
+            elif lhs.startswith("glob:"):
+                pat_str = lhs[5:]
+                if not pat_str:
+                    continue
+                kind = "glob"
+                rx_str = re.escape(pat_str).replace(r"\*", r"[^\n]*").replace(r"\?", ".")
+                compiled = re.compile(rx_str, re.MULTILINE)
             elif lhs.startswith("literal:"):
                 lit = lhs[8:]
                 if not lit:
@@ -593,12 +727,15 @@ def load_rules(path):
     return rules
 
 def main():
-    if len(sys.argv) < 2:
-        print("ERR|Missing rules path argument", file=sys.stderr)
+    if len(sys.argv) < 3:
+        print("ERR|Missing rules or temp SHA list path argument", file=sys.stderr)
         return 1
 
+    rules_path = sys.argv[1]
+    shas_path = sys.argv[2]
+
     try:
-        rules = load_rules(sys.argv[1])
+        rules = load_rules(rules_path)
     except Exception as exc:
         print(f"ERR|{exc}", file=sys.stderr)
         return 1
@@ -618,106 +755,156 @@ def main():
 
     surface_counts = {}
 
-    # Stream 1a: Commit messages
-    rc, msg_out, msg_err = run_git(["log", "--all", "-z", "--format=%H\x1f%B"])
-    if rc != 0:
-        print(f"ERR|git log messages failed: {msg_err.strip()}", file=sys.stderr)
-        return 1
-    for rec in msg_out.split("\x00"):
-        if not rec:
-            continue
-        parts = rec.split("\x1f", 1)
-        if len(parts) != 2:
-            continue
-        sha, body = parts
-        for r_idx, kind, pat in rules:
-            if pat.search(body):
-                add_hit("commit_msgs", r_idx, kind, f"commit {sha[:8]}", surface_counts)
-
-    # Stream 1b: Blobs (diff hunks across all commits)
-    rc, diff_out, diff_err = run_git(["log", "--all", "-p", "-m", "--no-color", "--format=__GS_C__%H"])
-    if rc != 0:
-        print(f"ERR|git log diffs failed: {diff_err.strip()}", file=sys.stderr)
-        return 1
-    current_sha = ""
-    in_hunk = False
-    seen_blob_hits = set()
-    for line in diff_out.splitlines():
-        if line.startswith("__GS_C__"):
-            current_sha = line[8:16]
-            in_hunk = False
-            continue
-        if line.startswith("diff --git "):
-            in_hunk = False
-            continue
-        if line.startswith("@@ "):
-            in_hunk = True
-            continue
-        if not in_hunk or not line:
-            continue
-        if line[0] not in ("+", "-", " "):
-            continue
-        content = line[1:]
-        for r_idx, kind, pat in rules:
-            key = (r_idx, current_sha)
-            if key in seen_blob_hits:
+    try:
+        # Stream 1a: Commit messages
+        for rec in iter_nul_records(["log", "--all", "-z", "--format=%H%x1f%B"], "git log messages"):
+            parts = rec.split("\x1f", 1)
+            if len(parts) != 2:
                 continue
-            if pat.search(content):
-                seen_blob_hits.add(key)
-                add_hit("blobs", r_idx, kind, f"commit {current_sha}", surface_counts)
-
-    # Stream 2: Author and committer identities
-    rc, id_out, id_err = run_git(["log", "--all", "-z", "--format=%H\x1f%an\x1f%ae\x1f%cn\x1f%ce"])
-    if rc != 0:
-        print(f"ERR|git log identities failed: {id_err.strip()}", file=sys.stderr)
-        return 1
-    field_names = ("author name", "author email", "committer name", "committer email")
-    for rec in id_out.split("\x00"):
-        if not rec:
-            continue
-        parts = rec.split("\x1f")
-        if len(parts) != 5:
-            continue
-        sha = parts[0][:8]
-        for fname, fval in zip(field_names, parts[1:]):
+            sha, body = parts
             for r_idx, kind, pat in rules:
-                if pat.search(fval):
-                    add_hit("identities", r_idx, kind, f"commit {sha} ({fname})", surface_counts)
+                if pat.search(body):
+                    add_hit("commit_msgs", r_idx, kind, f"commit {sha[:8]}", surface_counts)
 
-    # Stream 3: Filenames in object database
-    rc, obj_out, obj_err = run_git(["rev-list", "--all", "--objects"])
-    if rc != 0:
-        print(f"ERR|git rev-list objects failed: {obj_err.strip()}", file=sys.stderr)
-        return 1
-    seen_paths = set()
-    for line in obj_out.splitlines():
-        if " " not in line:
-            continue
-        _, obj_path = line.split(" ", 1)
-        if not obj_path or obj_path in seen_paths:
-            continue
-        seen_paths.add(obj_path)
-        for r_idx, kind, pat in rules:
-            if pat.search(obj_path):
-                add_hit("filenames", r_idx, kind, obj_path, surface_counts)
+        # Stream 2: Author and committer identities
+        field_names = ("author name", "author email", "committer name", "committer email")
+        for rec in iter_nul_records(
+            ["log", "--all", "-z", "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce"],
+            "git log identities",
+        ):
+            parts = rec.split("\x1f")
+            if len(parts) != 5:
+                continue
+            sha = parts[0][:8]
+            for fname, fval in zip(field_names, parts[1:]):
+                for r_idx, kind, pat in rules:
+                    if pat.search(fval):
+                        add_hit("identities", r_idx, kind, f"commit {sha} ({fname})", surface_counts)
 
-    # Stream 4: Tags (tag names + annotated tag messages)
-    rc, tag_out, tag_err = run_git(["for-each-ref", "--format=%(refname:short)%01%(objecttype)%01%(contents)%00", "refs/tags"])
-    if rc != 0:
-        print(f"ERR|git for-each-ref tags failed: {tag_err.strip()}", file=sys.stderr)
+        # Pass 1: Stream rev-list objects -> check Surface 3 (filenames) inline & collect unique SHAs
+        sha_paths = {}
+        seen_paths = set()
+        with open(shas_path, "w", encoding="ascii", newline="\n") as sha_fh:
+            proc = subprocess.Popen(
+                ["git", "-c", "core.quotePath=false", "rev-list", "--all", "--objects"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            err_t, err_chunks = start_stderr_drain(proc.stderr)
+            try:
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace")
+                    if not line:
+                        continue
+                    if " " in line:
+                        sha, obj_path = line.split(" ", 1)
+                    else:
+                        sha, obj_path = line, ""
+                    if obj_path and obj_path not in seen_paths:
+                        seen_paths.add(obj_path)
+                        for r_idx, kind, pat in rules:
+                            if pat.search(obj_path):
+                                add_hit("filenames", r_idx, kind, obj_path, surface_counts)
+                    if sha and sha not in sha_paths:
+                        sha_paths[sha] = obj_path
+                        sha_fh.write(sha + "\n")
+            finally:
+                proc.stdout.close()
+                rc = proc.wait()
+                err_t.join()
+            if rc != 0:
+                err_text = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"git rev-list objects failed: {err_text}")
+
+        # Pass 2: Stream unique blobs via git cat-file --batch (stdin from temp file avoids Windows pipe deadlock)
+        with open(shas_path, "rb") as sha_in:
+            proc = subprocess.Popen(
+                ["git", "cat-file", "--batch"],
+                stdin=sha_in,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            err_t, err_chunks = start_stderr_drain(proc.stderr)
+            try:
+                while True:
+                    hdr_raw = proc.stdout.readline()
+                    if not hdr_raw:
+                        break
+                    hdr = hdr_raw.rstrip(b"\r\n").decode("ascii", errors="replace")
+                    parts = hdr.split(" ")
+                    if len(parts) == 2 and parts[1] == "missing":
+                        continue
+                    if len(parts) != 3:
+                        raise RuntimeError(f"Unexpected cat-file header: {hdr!r}")
+                    obj_sha, obj_type, size_str = parts
+                    obj_size = int(size_str)
+
+                    if obj_type != "blob":
+                        remaining = obj_size
+                        while remaining > 0:
+                            skip = proc.stdout.read(min(remaining, ONE_MIB))
+                            if not skip:
+                                raise RuntimeError("Unexpected EOF skipping non-blob object")
+                            remaining -= len(skip)
+                        _ = proc.stdout.read(1)
+                        continue
+
+                    sample_path = sha_paths.get(obj_sha, "")
+                    loc = f"blob {obj_sha[:8]} ({sample_path})" if sample_path else f"blob {obj_sha[:8]}"
+
+                    if obj_size <= TWO_MIB:
+                        data = read_exact(proc.stdout, obj_size)
+                        _ = proc.stdout.read(1)
+                        text = data.decode("utf-8", errors="replace")
+                        for r_idx, kind, pat in rules:
+                            if pat.search(text):
+                                add_hit("blobs", r_idx, kind, loc, surface_counts)
+                    else:
+                        matched_rules = set()
+                        remaining = obj_size
+                        tail = b""
+                        while remaining > 0:
+                            to_read = min(remaining, ONE_MIB)
+                            chunk = read_exact(proc.stdout, to_read)
+                            remaining -= len(chunk)
+                            window = tail + chunk
+                            text = window.decode("utf-8", errors="replace")
+                            for r_idx, kind, pat in rules:
+                                if r_idx in matched_rules:
+                                    continue
+                                if pat.search(text):
+                                    matched_rules.add(r_idx)
+                                    add_hit("blobs", r_idx, kind, loc, surface_counts)
+                            tail = window[-OVERLAP:] if len(window) > OVERLAP else window
+                        _ = proc.stdout.read(1)
+            finally:
+                proc.stdout.close()
+                rc = proc.wait()
+                err_t.join()
+            if rc != 0:
+                err_text = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"git cat-file --batch failed: {err_text}")
+
+        # Stream 4: Tags (tag names + annotated tag messages)
+        for rec in iter_nul_records(
+            ["for-each-ref", "--format=%(refname:short)%01%(objecttype)%01%(contents)%00", "refs/tags"],
+            "git for-each-ref tags",
+        ):
+            parts = rec.split("\x01", 2)
+            if len(parts) != 3:
+                continue
+            tag_name = parts[0].lstrip("\r\n")
+            tag_body = parts[2]
+            if not tag_name:
+                continue
+            for r_idx, kind, pat in rules:
+                if pat.search(tag_name):
+                    add_hit("tags", r_idx, kind, f"tag name '{tag_name}'", surface_counts)
+                if tag_body.strip() and pat.search(tag_body):
+                    add_hit("tags", r_idx, kind, f"tag '{tag_name}'", surface_counts)
+    except Exception as exc:
+        print(f"ERR|{exc}", file=sys.stderr)
         return 1
-    for rec in tag_out.split("\x00"):
-        if not rec:
-            continue
-        parts = rec.split("\x01", 2)
-        if len(parts) != 3:
-            continue
-        tag_name, _obj_type, tag_body = parts
-        for r_idx, kind, pat in rules:
-            if pat.search(tag_name):
-                add_hit("tags", r_idx, kind, f"tag name '{tag_name}'", surface_counts)
-            if tag_body.strip() and pat.search(tag_body):
-                add_hit("tags", r_idx, kind, f"tag '{tag_name}'", surface_counts)
 
     blobs_total = surface_counts.get("blobs", 0) + surface_counts.get("commit_msgs", 0)
     if blobs_total == 0:
@@ -743,13 +930,17 @@ if __name__ == "__main__":
 '@
 
     $verifyScript = Join-Path $TempDir "verify.py"
+    $shasPath = Join-Path $TempDir "shas.txt"
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($verifyScript, $pySource, $utf8NoBom)
     try {
-        return (Invoke-Native $PyCmd @($verifyScript, $RulesPath))
+        return (Invoke-Native $PyCmd @($verifyScript, $RulesPath, $shasPath))
     } finally {
         if (Test-Path -LiteralPath $verifyScript) {
             Remove-Item -LiteralPath $verifyScript -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $shasPath) {
+            Remove-Item -LiteralPath $shasPath -Force -ErrorAction SilentlyContinue
         }
     }
 }
@@ -801,6 +992,7 @@ $OrigLoc = Get-Location
 $TempBase = $null
 $TempRulesUtf8 = $null
 $Mode1Ran = $false
+$PushSucceeded = $false
 $ScriptExitCode = 0
 
 try {
@@ -820,6 +1012,11 @@ try {
         $RepoUrl = Read-Host "`n  Repository"
     }
 
+    $trimmedRawRepo = if ($null -ne $RepoUrl) { $RepoUrl.Trim().Trim('"', "'").Trim() } else { "" }
+    if ($trimmedRawRepo -match '^(?:[A-Za-z]:[\\/]|\\\\|\.\.?[\\/]|file://)') {
+        throw "Local filesystem paths are not supported ('$trimmedRawRepo'). Pass a remote URL instead (owner/repo, HTTPS, or SSH)."
+    }
+
     $RepoUrl = Normalize-RepoUrl $RepoUrl
     if ([string]::IsNullOrWhiteSpace($RepoUrl)) {
         throw "No repository URL provided."
@@ -828,14 +1025,14 @@ try {
 
     $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $TempBase = Join-Path $env:TEMP "git-scrub-$Stamp"
-    $CloneDir = Join-Path $TempBase "repo"
+    $CloneDir = Join-Path $TempBase "repo.git"
     New-Item -ItemType Directory -Path $TempBase -Force | Out-Null
 
-    Write-Info "Cloning isolated copy into temp workspace..."
+    Write-Info "Cloning isolated bare copy into temp workspace..."
     Write-Hint $CloneDir
-    $cloneRes = Invoke-Native "git" @("clone", $RepoUrl, $CloneDir)
-    if ($cloneRes.ExitCode -ne 0) {
-        throw "git clone failed: $($cloneRes.Text)"
+    $cloneExit = Invoke-NativeLive "git" @("-c", "core.longpaths=true", "clone", "--bare", "--progress", $RepoUrl, $CloneDir)
+    if ($cloneExit -ne 0) {
+        throw "git clone --bare failed (exit $cloneExit)."
     }
 
     Set-Location $CloneDir
@@ -846,30 +1043,39 @@ try {
         throw "Repository is empty (no commits / HEAD found). Nothing to scrub."
     }
 
-    $brRes = Invoke-Native "git" @("branch", "--show-current")
+    # In a bare clone, all remote branches live directly under refs/heads
+    $localBrRes = Invoke-Native "git" @("for-each-ref", "--format=%(refname:short)", "refs/heads")
+    if ($localBrRes.ExitCode -ne 0) {
+        throw "Failed to inspect branches: $($localBrRes.Text)"
+    }
+    $allBranches = New-Object System.Collections.Generic.List[string]
+    foreach ($rawB in $localBrRes.Lines) {
+        $b = $rawB.Trim()
+        if ($b) { $allBranches.Add($b) }
+    }
+    if ($allBranches.Count -eq 0) {
+        throw "Repository has no branches under refs/heads. Nothing to scrub."
+    }
+
+    $brRes = Invoke-Native "git" @("symbolic-ref", "--short", "HEAD")
     $Branch = if ($brRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($brRes.Text)) {
         $brRes.Text.Trim()
     } else {
-        "main"
+        $allBranches[0]
     }
 
-    # Enumerate remote branches (exclude origin/HEAD)
-    $remRes = Invoke-Native "git" @("for-each-ref", "--format=%(refname:short)", "refs/remotes/origin")
-    if ($remRes.ExitCode -ne 0) {
-        throw "Failed to inspect remote branches: $($remRes.Text)"
-    }
-    $remoteBranches = New-Object System.Collections.Generic.List[string]
-    foreach ($rawB in $remRes.Lines) {
-        $b = $rawB.Trim()
-        if (-not $b -or $b -eq "origin/HEAD" -or $b -eq "origin") { continue }
-        if ($b.StartsWith("origin/")) {
-            $remoteBranches.Add($b.Substring(7))
-        }
+    $maxShownBranches = 4
+    if ($allBranches.Count -gt $maxShownBranches) {
+        $shownBranches = ($allBranches | Select-Object -First $maxShownBranches) -join ", "
+        $branchListDisplay = "$shownBranches, +$($allBranches.Count - $maxShownBranches) more"
+    } else {
+        $branchListDisplay = $allBranches -join ", "
     }
 
     $ScrubAllBranches = $false
-    if ($remoteBranches.Count -gt 1) {
-        Write-Info "Multiple remote branches detected ($($remoteBranches.Count)): $($remoteBranches -join ', ')"
+    $SelectedDefaultOnly = $false
+    if ($allBranches.Count -gt 1) {
+        Write-Info "Multiple branches detected ($($allBranches.Count)): $branchListDisplay"
         Write-Host "    [1] All branches (recommended)" -ForegroundColor White
         Write-Host "    [2] Default branch only ($Branch)" -ForegroundColor White
         while ($true) {
@@ -879,35 +1085,58 @@ try {
                 break
             } elseif ($scopeAns -eq "2") {
                 $ScrubAllBranches = $false
+                $SelectedDefaultOnly = $true
                 break
             }
             Write-Warn "Please enter 1 or 2."
         }
     }
 
-    if ($ScrubAllBranches) {
-        $localBrRes = Invoke-Native "git" @("for-each-ref", "--format=%(refname:short)", "refs/heads")
-        if ($localBrRes.ExitCode -ne 0) {
-            throw "Failed to inspect local branches: $($localBrRes.Text)"
-        }
-        $localSet = @()
-        foreach ($lb in $localBrRes.Lines) {
-            if ($lb.Trim()) { $localSet += $lb.Trim() }
-        }
-        foreach ($rb in $remoteBranches) {
-            if ($localSet -notcontains $rb) {
-                $trackRes = Invoke-Native "git" @("branch", "--track", $rb, "origin/$rb")
-                if ($trackRes.ExitCode -ne 0) {
-                    throw "Failed to create local tracking branch '$rb': $($trackRes.Text)"
+    if ($SelectedDefaultOnly) {
+        foreach ($other in $allBranches) {
+            if ($other -cne $Branch) {
+                $delBr = Invoke-Native "git" @("update-ref", "-d", "refs/heads/$other")
+                if ($delBr.ExitCode -ne 0) {
+                    throw "Failed to isolate branch '$other': $($delBr.Text)"
                 }
             }
         }
-        $ScopeSummary = "All branches ($($remoteBranches.Count): $($remoteBranches -join ', '))"
+        $allTagsRes = Invoke-Native "git" @("tag")
+        if ($allTagsRes.ExitCode -ne 0) {
+            throw "Failed to list tags: $($allTagsRes.Text)"
+        }
+        $mergedTagsRes = Invoke-Native "git" @("tag", "--merged", $Branch)
+        if ($mergedTagsRes.ExitCode -ne 0) {
+            throw "Failed to inspect tags merged into '$Branch': $($mergedTagsRes.Text)"
+        }
+        $mergedSet = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::Ordinal)
+        foreach ($mt in $mergedTagsRes.Lines) {
+            $mtTrim = $mt.Trim()
+            if ($mtTrim) { [void]$mergedSet.Add($mtTrim) }
+        }
+        $prunedTagCount = 0
+        foreach ($t in $allTagsRes.Lines) {
+            $tTrim = $t.Trim()
+            if ($tTrim -and -not $mergedSet.Contains($tTrim)) {
+                $delTag = Invoke-Native "git" @("update-ref", "-d", "refs/tags/$tTrim")
+                if ($delTag.ExitCode -ne 0) {
+                    throw "Failed to isolate tag '$tTrim': $($delTag.Text)"
+                }
+                $prunedTagCount++
+            }
+        }
+        if ($prunedTagCount -gt 0) {
+            Write-Info "Isolated scope: excluded $prunedTagCount tag(s) not merged into '$Branch' (temp clone only)"
+        }
+    }
+
+    if ($ScrubAllBranches) {
+        $ScopeSummary = "All branches ($($allBranches.Count): $branchListDisplay)"
     } else {
         $ScopeSummary = "Default branch ($Branch)"
     }
 
-    $countArgs = if ($ScrubAllBranches) { @("rev-list", "--count", "--all") } else { @("rev-list", "--count", "HEAD") }
+    $countArgs = if ($ScrubAllBranches) { @("rev-list", "--count", "--all") } else { @("rev-list", "--count", $Branch) }
     $cntRes = Invoke-Native "git" $countArgs
     $CommitCount = if ($cntRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($cntRes.Text)) {
         $cntRes.Text.Trim()
@@ -950,7 +1179,7 @@ try {
                 if (Test-TrackedRulesFile $RulesFile) {
                     throw "Refusing to overwrite tracked file '$RulesLabel'. Omit -RulesFile (defaults to rules.txt) or pass an untracked path such as custom.local.txt."
                 }
-                Build-RulesInteractive $RulesFile $RulesLabel
+                Build-RulesInteractive $RulesFile $RulesLabel $py $TempBase
             } elseif (-not [string]::IsNullOrWhiteSpace($ruleChoice) -and $ruleChoice -ne "1") {
                 throw "Invalid selection '$ruleChoice'. Expected 1 or 2."
             }
@@ -959,17 +1188,21 @@ try {
                 throw "Refusing to overwrite tracked file '$RulesLabel' (0 active rules). Omit -RulesFile (defaults to rules.txt) or pass an untracked path such as custom.local.txt."
             }
             Write-Warn "No active rules found in $RulesLabel -- launching interactive rule builder."
-            Build-RulesInteractive $RulesFile $RulesLabel
+            Build-RulesInteractive $RulesFile $RulesLabel $py $TempBase
         }
 
         $parsedRules = Parse-RuleLines $RulesFile
         if ($parsedRules.CleanLines.Count -eq 0) {
             throw "No active rules available in $RulesLabel."
         }
+        $rxCheck = Test-RegexRules $py $TempBase $parsedRules.CleanLines.ToArray()
+        if (-not $rxCheck.Ok) {
+            throw "Rule validation failed in ${RulesLabel}: $($rxCheck.Error)"
+        }
         Write-Ok "Loaded $($parsedRules.CleanLines.Count) active rule(s) from $RulesLabel"
     } else {
-        Write-Host "  Enter repo-relative file/folder paths to erase (comma-separated)." -ForegroundColor White
-        Write-Hint "Example: .env, secrets/key.json, old-folder/"
+        Write-Host "  Enter repo-relative file/folder paths or globs to erase (comma-separated)." -ForegroundColor White
+        Write-Hint "Example: .env, *.key, secrets/key.json, app/[id]/page.tsx, old-folder/"
         $rawPaths = (Read-Host "  Paths to erase").Trim()
 
         foreach ($p in ($rawPaths -split ",")) {
@@ -990,28 +1223,34 @@ try {
         $allHistoryPaths = $null
 
         foreach ($p in $pathsToRemove) {
-            $chk = Invoke-Native "git" @("log", "--all", "-n", "1", "--oneline", "--", $p)
+            $isGlob = ($p.IndexOf('*') -ge 0) -or ($p.IndexOf('?') -ge 0)
+            $pathSpec = if ($isGlob) { $p } else { ":(literal)$p" }
+            $chk = Invoke-Native "git" @("-c", "core.quotePath=false", "log", "--all", "-n", "1", "--oneline", "--", $pathSpec)
             if ($chk.ExitCode -ne 0) {
                 throw "Git pre-check failed for '$p': $($chk.Text)"
             }
             if ([string]::IsNullOrWhiteSpace($chk.Text)) {
                 $missingPaths.Add($p)
                 if ($null -eq $allHistoryPaths) {
-                    $histRes = Invoke-Native "git" @("log", "--all", "--name-only", "--pretty=format:")
+                    $histRes = Invoke-Native "git" @("-c", "core.quotePath=false", "rev-list", "--all", "--objects")
                     if ($histRes.ExitCode -ne 0) {
                         throw "Failed to scan historical filenames: $($histRes.Text)"
                     }
                     $seenSet = New-Object System.Collections.Generic.HashSet[string]
                     foreach ($hp in $histRes.Lines) {
-                        $trimmedHp = $hp.Trim()
-                        if ($trimmedHp) { [void]$seenSet.Add($trimmedHp) }
+                        $spIdx = $hp.IndexOf(' ')
+                        if ($spIdx -ge 0 -and $spIdx -lt ($hp.Length - 1)) {
+                            $objPath = $hp.Substring($spIdx + 1)
+                            if ($objPath) { [void]$seenSet.Add($objPath) }
+                        }
                     }
                     $allHistoryPaths = @($seenSet)
                 }
 
                 $pNoTrail = $p.TrimEnd('/')
+                $pEsc = [System.Management.Automation.WildcardPattern]::Escape($pNoTrail)
                 $caseMatches = @($allHistoryPaths | Where-Object {
-                    ($_ -ieq $pNoTrail) -or ($_ -ilike "$pNoTrail/*")
+                    ($_ -ieq $pNoTrail) -or ($_ -ilike "$pEsc/*")
                 })
                 if ($caseMatches.Count -gt 0) {
                     $sample = ($caseMatches | Select-Object -First 3) -join ", "
@@ -1027,13 +1266,14 @@ try {
                     }
                 }
             } else {
-                Write-Ok "Confirmed in history: $p"
+                $kindTag = if ($isGlob) { "glob" } else { "literal" }
+                Write-Ok "Confirmed in history ($kindTag): $p"
             }
         }
 
         if ($missingPaths.Count -gt 0) {
             $cont = Read-Host "  One or more paths were not found. Continue anyway? (Y/N)"
-            if ($cont -notmatch "^[Yy]$") {
+            if (-not ($cont -match "^[Yy]$")) {
                 $userAborted = $true
                 Write-Warn "Scrub cancelled before rewrite."
             }
@@ -1060,9 +1300,9 @@ try {
             [System.IO.File]::WriteAllText($TempRulesUtf8, ($parsedRules.CleanLines -join "`n") + "`n", $utf8NoBom)
 
             Write-Info "Running git-filter-repo (files + commit messages + tags)..."
-            $frRes = Invoke-Native "git" @("filter-repo", "--force", "--replace-text", $TempRulesUtf8, "--replace-message", $TempRulesUtf8)
-            if ($frRes.ExitCode -ne 0) {
-                throw "git filter-repo failed: $($frRes.Text)"
+            $frExit = Invoke-NativeLive "git" @("filter-repo", "--force", "--replace-text", $TempRulesUtf8, "--replace-message", $TempRulesUtf8)
+            if ($frExit -ne 0) {
+                throw "git filter-repo failed (exit $frExit)."
             }
             Write-Ok "History rewrite complete"
 
@@ -1075,7 +1315,7 @@ try {
                 Write-Ok "Updated $changedRefs ref(s)"
             }
 
-            Write-Info "Scanning 4 history surfaces via Python verifier..."
+            Write-Info "Scanning 4 history surfaces via streaming Python verifier..."
             $vRes = Invoke-PythonVerify $py $TempRulesUtf8 $TempBase
             if ($vRes.ExitCode -ne 0 -and $vRes.ExitCode -ne 2) {
                 Write-Err "Python verification failed (exit $($vRes.ExitCode)): $($vRes.Text)"
@@ -1107,13 +1347,18 @@ try {
             $frArgs.Add("--force")
             $frArgs.Add("--invert-paths")
             foreach ($p in $pathsToRemove) {
-                $frArgs.Add("--path")
+                $isGlob = ($p.IndexOf('*') -ge 0) -or ($p.IndexOf('?') -ge 0)
+                if ($isGlob) {
+                    $frArgs.Add("--path-glob")
+                } else {
+                    $frArgs.Add("--path")
+                }
                 $frArgs.Add($p)
             }
 
-            $frRes = Invoke-Native "git" $frArgs.ToArray()
-            if ($frRes.ExitCode -ne 0) {
-                throw "git filter-repo failed: $($frRes.Text)"
+            $frExit = Invoke-NativeLive "git" $frArgs.ToArray()
+            if ($frExit -ne 0) {
+                throw "git filter-repo failed (exit $frExit)."
             }
             Write-Ok "Path removal complete"
 
@@ -1127,7 +1372,9 @@ try {
             }
 
             foreach ($p in $pathsToRemove) {
-                $pRes = Invoke-Native "git" @("log", "--all", "--oneline", "--", $p)
+                $isGlob = ($p.IndexOf('*') -ge 0) -or ($p.IndexOf('?') -ge 0)
+                $pathSpec = if ($isGlob) { $p } else { ":(literal)$p" }
+                $pRes = Invoke-Native "git" @("-c", "core.quotePath=false", "log", "--all", "--oneline", "--", $pathSpec)
                 if ($pRes.ExitCode -ne 0) {
                     Write-Err "Verification failed for '$p' (exit $($pRes.ExitCode)): $($pRes.Text)"
                     throw "Verification failed; aborting before push gate."
@@ -1146,7 +1393,7 @@ try {
         }
 
         Write-Info "Rebuilt commit timeline preview (latest 15 commits):"
-        $logArgs = if ($ScrubAllBranches) { @("log", "--all", "--oneline", "--decorate", "-n", "15") } else { @("log", "--oneline", "--decorate", "-n", "15") }
+        $logArgs = if ($ScrubAllBranches) { @("log", "--all", "--oneline", "--decorate", "-n", "15") } else { @("log", "--oneline", "--decorate", "-n", "15", $Branch) }
         $logRes = Invoke-Native "git" $logArgs
         if ($logRes.ExitCode -eq 0) {
             foreach ($l in $logRes.Lines) {
@@ -1183,34 +1430,47 @@ try {
         if ($DryRun) {
             Write-Host ""
             Write-Info "Dry-run complete -- nothing was pushed."
+        } elseif ($NothingChanged) {
+            Write-Host ""
+            Write-Info "Rewrite changed 0 refs -- skipping push."
         } else {
-            $pushCmdPreview = if ($ScrubAllBranches) { "git push origin --all --tags --force" } else { "git push origin $Branch --tags --force" }
+            $pushArgs = New-Object System.Collections.Generic.List[string]
+            $pushArgs.Add("push")
+            $pushArgs.Add("origin")
+            if ($ScrubAllBranches) {
+                $pushArgs.Add("--all")
+            } else {
+                $pushArgs.Add($Branch)
+            }
+            if ($afterTagCount -gt 0) {
+                $pushArgs.Add("--tags")
+            }
+            $pushArgs.Add("--force")
+            $pushCmdPreview = "git " + ($pushArgs -join " ")
+
+            $requiredToken = "PUSH"
+            if (-not $VerifyOk) {
+                $requiredToken = "FORCE-PUSH"
+                Write-Host ""
+                Write-Err "WARNING: Verification detected remaining leaks in the rewritten history!"
+                Write-Err "Pushing now will leave those matches on remote (review [FAIL] entries above)."
+            }
+
             Write-Host ""
             Write-Warn "Action: $pushCmdPreview"
-            $confirm = Read-Host "  Type PUSH to force-push the clean history (anything else cancels safely)"
+            $confirm = Read-Host "  Type $requiredToken to force-push (anything else cancels safely)"
 
-            if ($confirm -ceq "PUSH") {
-                Write-Info "Force-pushing clean history and tags to origin..."
-                $pushArgs = if ($ScrubAllBranches) {
-                    @("push", "origin", "--all", "--tags", "--force")
-                } else {
-                    @("push", "origin", $Branch, "--tags", "--force")
+            if ($confirm -ceq $requiredToken) {
+                Write-Info "Force-pushing clean history to origin..."
+                $pushExit = Invoke-NativeLive "git" $pushArgs.ToArray()
+                if ($pushExit -ne 0) {
+                    Write-Err "git push failed (exit $pushExit)."
+                    Write-Warn "Troubleshooting hints:"
+                    Write-Hint "- Branch protection / GH006: temporarily allow force-pushes in GitHub Settings -> Branches / Rules -> Rulesets, retry, then re-enable."
+                    Write-Hint '- Auth / 403 / GCM: reset CLI credentials with: git config --global credential.helper manager  then  "protocol=https`nhost=github.com`n" | git credential reject'
+                    throw "git push --force failed (exit $pushExit)."
                 }
-                $pushRes = Invoke-Native "git" $pushArgs
-                if ($pushRes.ExitCode -ne 0) {
-                    if ($pushRes.Text -match "protected branch|GH006|pre-receive hook") {
-                        Write-Warn "Push rejected by branch protection / repository ruleset (GH006 / pre-receive hook)."
-                        Write-Hint "Temporarily allow force-pushes in GitHub Settings -> Branches / Rules -> Rulesets,"
-                        Write-Hint "re-run git-scrub.ps1, then re-enable branch protection afterward."
-                    } elseif ($pushRes.Text -match "Authentication failed|403|Logon failed|could not read Username") {
-                        Write-Warn "Authentication failed. Run these two lines once to refresh Git Credential Manager, then retry:"
-                        Write-Hint 'git config --global credential.helper manager'
-                        Write-Hint '"protocol=https`nhost=github.com`n" | git credential reject'
-                    } else {
-                        Write-Err "Push failed: $($pushRes.Text)"
-                    }
-                    throw "git push --force failed."
-                }
+                $PushSucceeded = $true
                 Write-Ok "Clean history pushed to remote successfully!"
 
                 $topRule = New-RuleLine 68
@@ -1227,6 +1487,7 @@ try {
                     Write-Host "    git fetch origin --tags --force" -ForegroundColor Green
                     Write-Host "    git reset --hard origin/$Branch" -ForegroundColor Green
                 }
+                Write-Hint "Do NOT run 'git pull' and push back, or you will restore the old commits on remote."
                 Write-Host ""
             } else {
                 Write-Warn "Push cancelled. Nothing on remote was changed."
@@ -1264,7 +1525,7 @@ try {
         }
     }
 
-    if ($Mode1Ran -and (Test-Path -LiteralPath $RulesFile)) {
+    if ($Mode1Ran -and $PushSucceeded -and (-not $DryRun) -and ($ScriptExitCode -eq 0) -and (Test-Path -LiteralPath $RulesFile)) {
         if (Test-TrackedRulesFile $RulesFile) {
             Write-Info "Tracked file '$RulesLabel' is protected and will not be cleared."
         } else {

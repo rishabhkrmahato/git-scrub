@@ -1,15 +1,25 @@
 <div align="center">
-  <img src="./banner.svg" alt="git-scrub — Safe Git History Scrubber for Windows" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./banner-light.svg" />
+    <img src="./banner-dark.svg" alt="git-scrub — Safe, Isolated Git History Scrubber for Windows" width="100%" />
+  </picture>
 
   <p><strong>Safe, isolated Windows PowerShell wrapper around <code>git-filter-repo</code> for scrubbing text, commit/tag messages, or leaked paths across full Git history.</strong></p>
 
   <p>
     <img src="https://img.shields.io/badge/PowerShell-5.1_%26_7+-5391FE?style=flat-square&logo=powershell&logoColor=white" alt="PowerShell 5.1 & 7+" />
     <img src="https://img.shields.io/badge/Platform-Windows-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows" />
-    <img src="https://img.shields.io/badge/Engine-git--filter--repo-22D3EE?style=flat-square&logo=git&logoColor=090D12" alt="git-filter-repo" />
+    <img src="https://img.shields.io/badge/Engine-git--filter--repo-D4AF6A?style=flat-square&logo=git&logoColor=070708" alt="git-filter-repo" />
     <img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square" alt="MIT License" />
   </p>
 </div>
+
+> **Which Mode Do I Need?**
+> - **Mode `[1]` (Text & Message Scrub):** Redact or delete leaked text, secrets, URLs, or usernames *inside* file contents, commit messages, and tags.
+> - **Mode `[2]` (File / Folder Erase):** Permanently remove leaked files or folders (such as `.env`, `*.key`, or `app/[id]/page.tsx`) from every commit in history.
+>
+> Your local working folders are **never touched** — every scrub runs inside a fresh bare clone in `%TEMP%`, and `-DryRun` is zero-risk.
 
 > **Platform:** **Windows** (`powershell.exe` 5.1+ or `pwsh.exe` 7+) with Git for Windows and Python 3. *(Linux/macOS users can invoke `git-filter-repo` directly from bash/zsh.)*
 
@@ -18,14 +28,15 @@
 ## Safety Pipeline
 
 ```text
-Remote Repo ─▶ %TEMP% Clone ─▶ Rewrite & Python Verify ─▶ Summary & PUSH Gate ─▶ Shred %TEMP%
+Remote Repo ─▶ %TEMP% Bare Clone ─▶ Rewrite & Streaming Python Verify ─▶ Summary & PUSH Gate ─▶ Shred %TEMP%
 ```
 
-* **Zero local disk mutation:** Always clones into `%TEMP%\git-scrub-<stamp>\repo` and deletes the workspace (including `rules-clean.txt` and read-only packfiles) in `finally`.
-* **Dry-run mode (`-DryRun`):** Runs the complete clone, rewrite, and 4-surface Python verification without modifying anything on remote.
-* **Smart multi-branch scope:** Detects all remote branches (`refs/remotes/origin`), asks whether to scrub all branches or only the default branch, and creates tracking branches before rewriting.
-* **Zero-false-green verification:** Mode `[1]` runs an inline Python 3 scanner across file diffs, commit messages, author/committer identities, object filenames, and annotated tag messages; Mode `[2]` verifies history removal per path with explicit exit-code checks.
-* **Hard `PUSH` gate & tracked-file guard:** Requires exact case-sensitive `PUSH` before force-pushing, and refuses to wipe tracked rule templates such as `rules.example.txt`.
+* **Zero local disk mutation:** Always clones with `git clone --bare --progress` (`core.longpaths=true`) into `%TEMP%\git-scrub-<stamp>\repo.git` — no working tree is ever checked out, avoiding Windows `MAX_PATH`, case-collision, and LFS smudge issues. Local paths are rejected upfront.
+* **True branch & tag isolation:** Reads branches directly from `refs/heads` (and resolves default branch via `symbolic-ref HEAD`). When choosing `[2] Default branch only`, other local branches and unmerged tags are pruned inside the disposable `%TEMP%` clone only — never on the remote.
+* **Live progress & interactive auth pass-through:** Runs `git clone`, `git filter-repo`, and `git push` directly against the console so native `--progress` bars and SSH / Git Credential Manager prompts work smoothly.
+* **Dry-run mode (`-DryRun`):** Runs the complete bare clone, rewrite, and 4-surface streaming Python verification without modifying anything on remote or prompting to wipe `rules.txt`.
+* **O(1)-RAM streaming Python verification:** Mode `[1]` streams commit messages, identities, object filenames, and tags via `Popen` and scans unique blobs via `git cat-file --batch` (1 MiB chunks with 4 KiB overlap for blobs > 2 MiB) across `regex:`, `glob:`, `literal:`, and plain rules; Mode `[2]` verifies history removal per path with literal/glob parity.
+* **Auto-skip & hard `PUSH` gate:** Automatically skips pushing when 0 refs changed (`NO CHANGES`), requires exact `FORCE-PUSH` with a red warning if `LEAKS FOUND`, requires exact `PUSH` otherwise, omits `--tags` when 0 tags exist, protects tracked rule files (`git -C <dir> ls-files`), and only prompts to clear `rules.txt` after a successful, non-dry-run push.
 
 ---
 
@@ -44,18 +55,20 @@ Remote Repo ─▶ %TEMP% Clone ─▶ Rewrite & Python Verify ─▶ Summary & 
 
 [2/5] TARGET & SCOPE ─────────────────────────────────────────────────
   [ OK ] Target URL: https://github.com/owner/repo.git
-  [INFO] Cloning isolated copy into temp workspace...
-         C:\Users\name\AppData\Local\Temp\git-scrub-20261205-233555\repo
-  [INFO] Multiple remote branches detected (2): dev, main
+  [INFO] Cloning isolated bare copy into temp workspace...
+         C:\Users\name\AppData\Local\Temp\git-scrub-20261230-162000\repo.git
+  Cloning into bare repository '...repo.git'...
+  [INFO] Multiple branches detected (2): dev, main
   [ OK ] Ready: All branches (2: dev, main) (18 commits, 2 tag(s))
 
 [3/5] RULES ──────────────────────────────────────────────────────────
   [ OK ] Loaded 2 active rule(s) from rules.txt
 
 [4/5] SCRUB & VERIFY ─────────────────────────────────────────────────
+  [INFO] Running git-filter-repo (files + commit messages + tags)...
   [ OK ] History rewrite complete
   [ OK ] Updated 4 ref(s)
-  [INFO] Scanning 4 history surfaces via Python verifier...
+  [INFO] Scanning 4 history surfaces via streaming Python verifier...
   [ OK ] 0 matches in blobs and commit messages
   [ OK ] 0 matches in author/committer identities
   [ OK ] 0 matches in object filenames
@@ -74,7 +87,7 @@ Remote Repo ─▶ %TEMP% Clone ─▶ Rewrite & Python Verify ─▶ Summary & 
 └────────────────────────────────────────────────────────────────────┘
 
   [INFO] Dry-run complete -- nothing was pushed.
-  [ OK ] Cleaned up temporary workspace: C:\Users\name\AppData\Local\Temp\git-scrub-20261205-233555
+  [ OK ] Cleaned up temporary workspace: C:\Users\name\AppData\Local\Temp\git-scrub-20261230-162000
 ```
 
 ---
@@ -90,10 +103,14 @@ Remote Repo ─▶ %TEMP% Clone ─▶ Rewrite & Python Verify ─▶ Summary & 
 
 ## Quick Start & CLI Reference
 
-1. **Clone or download** this repository:
+1. **Clone the repository** or **download `git-scrub.ps1` directly** (standalone single-file script):
    ```powershell
+   # Option A: clone repo
    git clone https://github.com/rishabhkrmahato/git-scrub.git
    cd git-scrub
+
+   # Option B: standalone download
+   Invoke-WebRequest -Uri "https://raw.githubusercontent.com/rishabhkrmahato/git-scrub/main/git-scrub.ps1" -OutFile ".\git-scrub.ps1"
    ```
 
 2. **Commit & push any wanted local changes** in your target repository first (scrubbing rewrites remote history).
@@ -127,30 +144,40 @@ Remote Repo ─▶ %TEMP% Clone ─▶ Rewrite & Python Verify ─▶ Summary & 
      # For any other checked-out branch: git checkout <branch>; git reset --hard origin/<branch>
      ```
 
-> **Optional (full local disk purge):** Git retains pre-scrub objects in your local reflog for ~30–90 days, and unpushed local tags are not overwritten by `fetch --tags`. Close GitHub Desktop / VS Code to avoid file locks, then run:
+> **WARNING — Never run `git pull` and push back:** After rewriting history, **never run `git pull` and push back**, or you will merge the old commits and push the scrubbed secrets right back to remote. Always use `git fetch` + `git reset --hard` above (or re-clone fresh).
+
+> **Optional (full local disk purge):** Git retains pre-scrub objects in your local reflog for ~30–90 days, and unpushed local tags are not overwritten by `fetch --tags`. Close any GUI Git clients or editors holding locks on `.git`, then run:
 > ```powershell
 > git tag                              # inspect unpushed local tags; remove with: git tag -d <tag>
 > git reflog expire --expire=now --all
 > git gc --prune=now
 > ```
 
+## Team & Complex Repo Notes
+
+* **Collaborators must hard-reset or re-clone:** Anyone with an existing clone must run `git fetch origin --prune --tags --force` + `git reset --hard origin/<branch>` (or re-clone). Warn teammates never to `git pull` and push back.
+* **Commit signatures invalidated:** Rewriting commits changes commit SHAs, which invalidates GPG / SSH commit signatures on rewritten commits.
+* **GitHub pull request cache (`refs/pull/*`):** Force-pushing rewrites branches and tags, not GitHub's read-only PR refs or cached web views. For sensitive leaks on GitHub, contact **GitHub Support** to request a cache/object purge after scrubbing.
+* **Rotate leaked credentials immediately:** History scrubbing cannot recall forks, CI logs, or search/archive mirrors. Always **revoke and rotate** exposed API keys, tokens, or passwords right away.
+
 ### CLI Options
 
 | Flag | Alias / Variant | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `-RepoUrl <url>` | Positional `#1` | Prompted | GitHub shorthand (`owner/repo`, `owner/repo.git`), full browser URL (`/tree/...`, `/blob/...`, `?query`, `#fragment`), `git@...`, or `ssh://...` |
-| `-RulesFile <path>` | Positional `#2` | `.\rules.txt` | Path to a custom rules file (tracked files like `rules.example.txt` are protected from overwrite and post-scrub wipe) |
-| `-DryRun` | — | Off | Clones, rewrites, and runs full verification inside `%TEMP%`, renders the summary card, and skips `PUSH` |
+| `-RepoUrl <url>` | Positional `#1` | Prompted | GitHub shorthand (`owner/repo`, `owner/repo.git`), full browser URL (`/tree/...`, `/blob/...`, `?query`, `#fragment`), `git@...`, or `ssh://...` (local paths are rejected) |
+| `-RulesFile <path>` | Positional `#2` | `.\rules.txt` | Path to a custom rules file (tracked files in any repo, such as `rules.example.txt`, are protected from overwrite and post-scrub wipe) |
+| `-DryRun` | — | Off | Clones bare, rewrites, and runs full streaming verification inside `%TEMP%`, renders the summary card, skips `PUSH`, and never prompts to wipe `rules.txt` |
 | `-Help` | `-h`, `/?`, `--help`, `-help` | Off | Displays the styled CLI usage card and exits cleanly |
 
 ### Interactive Modes
 
 * **`[1]` Replace / redact text across blobs, commit messages & tags:**
   * Loads active rules from `rules.txt` (or your `-RulesFile`) or launches the **Interactive Rule Builder** (`[Enter]` -> `REDACTED`, `NONE` -> empty deletion, custom text).
-  * Match type `[1]` (case-insensitive) auto-escapes `\` to `\\` in replacements so Windows paths stay safe in Python `re.sub`; `[3]` (raw regex) supports Python backreferences (`\1`, `\g<1>`).
+  * Match type `[1]` (case-insensitive) auto-escapes `\` to `\\` in replacements so Windows paths stay safe in Python `re.sub`; `[3]` (raw regex) validates syntax upfront via Python `re.compile(..., re.MULTILINE)` and supports backreferences (`\1`, `\g<1>`).
 * **`[2]` Permanently erase file(s) / folder(s) (`--invert-paths`):**
   * Normalizes comma-separated paths (`\` -> `/`, strips quotes and leading `./` or `/`).
-  * Pre-checks every path against repository history before rewriting and flags Windows case mismatches or typos.
+  * **Wildcard vs. literal parity:** Patterns containing `*` or `?` (e.g. `*.env`, `secrets/*.key`) use `--path-glob` and standard pathspecs; everything else — including bracketed routes like `app/[id]/page.tsx` — stays strictly literal via `--path` and `:(literal)<path>`.
+  * Pre-checks every path against repository history before rewriting and uses `git rev-list --all --objects` to suggest fixes for Windows case mismatches or typos.
 
 ---
 
@@ -162,6 +189,7 @@ Copy `rules.example.txt` to `rules.txt` (gitignored) for repeatable batch scrubs
 regex:(?i)old-username==>REDACTED
 regex:(?i)temporary-secret==>
 regex:(?i)C:\\Users\\oldname==>C:\\Users\\REDACTED
+glob:secret_token_*==>REDACTED
 literal:ExactCaseToken==>REDACTED
 https://example.com/private-link==>https://example.com/removed
 ```
@@ -187,7 +215,7 @@ If `rules.txt` is missing or has no active rules, `git-scrub.ps1` launches the I
 ## Troubleshooting
 
 ### `Authentication failed` or `403` when force-pushing
-GitHub rejects HTTPS password auth, and GitHub Desktop stores credentials separately from CLI `git`. Run these two commands once in PowerShell to reset CLI credentials to Git Credential Manager, then re-run `git-scrub.ps1`:
+GitHub rejects HTTPS password auth, and GUI Git clients may store credentials separately from CLI `git`. Run these two commands once in PowerShell to reset CLI credentials to Git Credential Manager, then re-run `git-scrub.ps1`:
 
 ```powershell
 git config --global credential.helper manager
