@@ -577,6 +577,9 @@ function Test-TrackedRulesFile([string]$Path) {
 
 function Get-RefSnapshot {
     $res = Invoke-Native "git" @("show-ref")
+    if ($res.ExitCode -eq 1 -and [string]::IsNullOrWhiteSpace($res.Text)) {
+        return @{}
+    }
     if ($res.ExitCode -ne 0) {
         throw "Failed to read repository refs: $($res.Text)"
     }
@@ -1360,6 +1363,7 @@ try {
         Write-Step 4 5 "SCRUB & VERIFY"
 
         $refsBefore = Get-RefSnapshot
+        $refsAfter = @{}
         $NothingChanged = $false
         $VerifyOk = $true
 
@@ -1461,6 +1465,10 @@ try {
             $RewriteSummary = "Mode 2: $($pathsToRemove.Count) path(s), $changedRefs ref(s) updated"
         }
 
+        $vanishedRefs = @($refsBefore.Keys | Where-Object { -not $refsAfter.ContainsKey($_) } | Sort-Object)
+        $remainingBranchCount = @($refsAfter.Keys | Where-Object { $_ -like "refs/heads/*" }).Count
+        $defaultBranchExists = $refsAfter.ContainsKey("refs/heads/$Branch")
+
         Write-Info "Rebuilt commit timeline preview (latest 15 commits):"
         $logArgs = if ($ScrubAllBranches) { @("log", "--all", "--oneline", "--decorate", "-n", "15") } else { @("log", "--oneline", "--decorate", "-n", "15", $Branch) }
         $logRes = Invoke-Native "git" $logArgs
@@ -1487,7 +1495,15 @@ try {
 
         $afterTagsRes = Invoke-Native "git" @("tag")
         $afterTagCount = @($afterTagsRes.Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
-        $verifyLabel = if (-not $VerifyOk) { "LEAKS FOUND" } elseif ($NothingChanged) { "NO CHANGES" } else { "CLEAN" }
+        $verifyLabel = if (-not $VerifyOk) {
+            "LEAKS FOUND"
+        } elseif ($NothingChanged) {
+            "NO CHANGES"
+        } elseif ($vanishedRefs.Count -gt 0) {
+            "CLEAN (VANISHED REFS)"
+        } else {
+            "CLEAN"
+        }
 
         Write-SummaryCard `
             -Target $RepoUrl `
@@ -1496,6 +1512,19 @@ try {
             -Rewrite $RewriteSummary `
             -VerifyStatus $verifyLabel
 
+        if ($vanishedRefs.Count -gt 0) {
+            Write-Host ""
+            Write-Warn "git-filter-repo removed $($vanishedRefs.Count) ref(s) locally because all their commits became empty:"
+            foreach ($vr in $vanishedRefs) {
+                Write-Hint "- $vr"
+            }
+            Write-Warn "Force-pushing will NOT delete these ref(s) on the remote (old commits/files remain there until deleted)."
+            Write-Hint "Delete them manually from your local repo folder if desired:"
+            foreach ($vr in $vanishedRefs) {
+                Write-Host "    git push origin --delete $vr" -ForegroundColor Yellow
+            }
+        }
+
         if ($DryRun) {
             Write-Host ""
             Write-Info "Dry-run complete -- nothing was pushed."
@@ -1503,68 +1532,90 @@ try {
             Write-Host ""
             Write-Info "Rewrite changed 0 refs -- skipping push."
         } else {
-            $pushArgs = New-Object System.Collections.Generic.List[string]
-            $pushArgs.Add("push")
-            $pushArgs.Add("origin")
+            $pushRefspecs = New-Object System.Collections.Generic.List[string]
             if ($ScrubAllBranches) {
-                $pushArgs.Add("refs/heads/*:refs/heads/*")
+                if ($remainingBranchCount -gt 0) {
+                    $pushRefspecs.Add("refs/heads/*:refs/heads/*")
+                }
             } else {
-                $pushArgs.Add("refs/heads/${Branch}:refs/heads/${Branch}")
+                if ($defaultBranchExists) {
+                    $pushRefspecs.Add("refs/heads/${Branch}:refs/heads/${Branch}")
+                }
             }
             if ($afterTagCount -gt 0) {
-                $pushArgs.Add("refs/tags/*:refs/tags/*")
-            }
-            $pushArgs.Add("--force")
-            $pushCmdPreview = "git " + ($pushArgs -join " ")
-
-            $requiredToken = "PUSH"
-            if (-not $VerifyOk) {
-                $requiredToken = "FORCE-PUSH"
-                Write-Host ""
-                Write-Err "WARNING: Verification detected remaining leaks in the rewritten history!"
-                Write-Err "Pushing now will leave those matches on remote (review [FAIL] entries above)."
+                $pushRefspecs.Add("refs/tags/*:refs/tags/*")
             }
 
-            if ($SelectedDefaultOnly) {
+            if ($pushRefspecs.Count -eq 0) {
                 Write-Host ""
-                Write-Warn "Default-branch-only scope: other remote branches and unmerged tags are NOT modified and may still contain old data."
-            }
-
-            Write-Host ""
-            Write-Warn "Action: $pushCmdPreview"
-            $confirm = Read-Host "  Type $requiredToken to force-push (anything else cancels safely)"
-
-            if ($confirm -ceq $requiredToken) {
-                Write-Info "Force-pushing clean history to origin..."
-                $pushExit = Invoke-NativeLive "git" $pushArgs.ToArray()
-                if ($pushExit -ne 0) {
-                    Write-Err "git push failed (exit $pushExit)."
-                    Write-Warn "Troubleshooting hints:"
-                    Write-Hint "- Branch protection / GH006: temporarily allow force-pushes in GitHub Settings -> Branches / Rules -> Rulesets, retry, then re-enable."
-                    Write-Hint '- Auth / 403 / GCM: reset CLI credentials with: git config --global credential.helper manager  then  "protocol=https`nhost=github.com`n" | git credential reject'
-                    throw "git push --force failed (exit $pushExit)."
-                }
-                $PushSucceeded = $true
-                Write-Ok "Clean history pushed to remote successfully!"
-
-                $topRule = New-RuleLine 68
-                Write-Host "`n  $topRule" -ForegroundColor DarkCyan
-                Write-Host "  NEXT STEP: Sync your local repo folder on PC" -ForegroundColor Cyan
-                Write-Host "  $topRule" -ForegroundColor DarkCyan
-                Write-Host "  Open Terminal in your local repo folder and run:" -ForegroundColor White
-                if ($ScrubAllBranches) {
-                    Write-Host "    git fetch origin --prune --tags --force" -ForegroundColor Green
-                    Write-Host "    git checkout $Branch" -ForegroundColor Green
-                    Write-Host "    git reset --hard origin/$Branch" -ForegroundColor Green
-                    Write-Hint "(For any other checked-out branch: git checkout <branch>; git reset --hard origin/<branch>)"
-                } else {
-                    Write-Host "    git fetch origin --tags --force" -ForegroundColor Green
-                    Write-Host "    git reset --hard origin/$Branch" -ForegroundColor Green
-                }
-                Write-Hint "Do NOT run 'git pull' and push back, or you will restore the old commits on remote."
-                Write-Host ""
+                Write-Warn "All target ref(s) vanished during rewrite -- skipping git push."
+                Write-Hint "Use the 'git push origin --delete <ref>' command(s) above to remove them from the remote."
             } else {
-                Write-Warn "Push cancelled. Nothing on remote was changed."
+                $pushArgs = New-Object System.Collections.Generic.List[string]
+                $pushArgs.Add("push")
+                $pushArgs.Add("origin")
+                foreach ($rs in $pushRefspecs) {
+                    $pushArgs.Add($rs)
+                }
+                $pushArgs.Add("--force")
+                $pushCmdPreview = "git " + ($pushArgs -join " ")
+
+                $requiredToken = "PUSH"
+                if (-not $VerifyOk) {
+                    $requiredToken = "FORCE-PUSH"
+                    Write-Host ""
+                    Write-Err "WARNING: Verification detected remaining leaks in the rewritten history!"
+                    Write-Err "Pushing now will leave those matches on remote (review [FAIL] entries above)."
+                }
+
+                if ($SelectedDefaultOnly) {
+                    Write-Host ""
+                    Write-Warn "Default-branch-only scope: other remote branches and unmerged tags are NOT modified and may still contain old data."
+                }
+
+                Write-Host ""
+                Write-Warn "Action: $pushCmdPreview"
+                $confirm = Read-Host "  Type $requiredToken to force-push (anything else cancels safely)"
+
+                if ($confirm -ceq $requiredToken) {
+                    Write-Info "Force-pushing clean history to origin..."
+                    $pushExit = Invoke-NativeLive "git" $pushArgs.ToArray()
+                    if ($pushExit -ne 0) {
+                        Write-Err "git push failed (exit $pushExit)."
+                        Write-Warn "Troubleshooting hints:"
+                        Write-Hint "- Branch protection / GH006: temporarily allow force-pushes in GitHub Settings -> Branches / Rules -> Rulesets, retry, then re-enable."
+                        Write-Hint '- Auth / 403 / GCM: reset CLI credentials with: git config --global credential.helper manager  then  "protocol=https`nhost=github.com`n" | git credential reject'
+                        throw "git push --force failed (exit $pushExit)."
+                    }
+                    $PushSucceeded = $true
+                    Write-Ok "Clean history pushed to remote successfully!"
+
+                    $topRule = New-RuleLine 68
+                    Write-Host "`n  $topRule" -ForegroundColor DarkCyan
+                    Write-Host "  NEXT STEP: Sync your local repo folder on PC" -ForegroundColor Cyan
+                    Write-Host "  $topRule" -ForegroundColor DarkCyan
+                    Write-Host "  Open Terminal in your local repo folder and run:" -ForegroundColor White
+                    if ($ScrubAllBranches) {
+                        Write-Host "    git fetch origin --prune --tags --force" -ForegroundColor Green
+                        Write-Host "    git checkout $Branch" -ForegroundColor Green
+                        Write-Host "    git reset --hard origin/$Branch" -ForegroundColor Green
+                        Write-Hint "(For any other checked-out branch: git checkout <branch>; git reset --hard origin/<branch>)"
+                    } else {
+                        Write-Host "    git fetch origin --tags --force" -ForegroundColor Green
+                        Write-Host "    git reset --hard origin/$Branch" -ForegroundColor Green
+                    }
+                    Write-Hint "Do NOT run 'git pull' and push back, or you will restore the old commits on remote."
+                    if ($vanishedRefs.Count -gt 0) {
+                        Write-Host ""
+                        Write-Warn "Also delete vanished ref(s) from the remote:"
+                        foreach ($vr in $vanishedRefs) {
+                            Write-Host "    git push origin --delete $vr" -ForegroundColor Yellow
+                        }
+                    }
+                    Write-Host ""
+                } else {
+                    Write-Warn "Push cancelled. Nothing on remote was changed."
+                }
             }
         }
     }
