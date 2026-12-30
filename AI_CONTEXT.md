@@ -7,7 +7,7 @@
 ## Key Files
 
 - `git-scrub.ps1` — Pure 7-bit ASCII (UTF-8 no BOM, LF) dual-compatible CLI: `-RepoUrl`, `-RulesFile`, `-DryRun`, `-Help`/`-h`/`/?`, `Invoke-Native` + `Invoke-NativeLive`, `Test-RegexRules`, bare temp clone + branch/tag isolation, box/rail UI + `Write-SummaryCard`, Mode `[1]` text/msg/tag rewrite with O(1)-RAM streaming 4-surface Python verifier (`glob:`/`regex:`/`literal:`/plain), Mode `[2]` glob/literal path parity, and guarded cleanup.
-- `banner-dark.svg` / `banner-light.svg` — Self-contained `1200x260` obsidian/alabaster + brass animated typing banners (`git-scrub` <-> `scrub-git :)`, 12s CSS `@keyframes` on fixed `32px` pitch, no scripts/external URLs/`foreignObject`, `prefers-reduced-motion` fallback) switched via `<picture>` in `README.md`.
+- `banner-dark.svg` / `banner-light.svg` — Self-contained `1200x260` obsidian/white + brass (`#D5A848`/`#8C6314`) animated typing banners (`git-scrub` <-> `scrub-git :)`, 12s CSS `@keyframes` on fixed `32px` pitch, no scripts/external URLs/`foreignObject`, `prefers-reduced-motion` fallback) switched via `<picture>` in `README.md`.
 - `rules.example.txt` — Tracked template showing `regex:`, `glob:`, `literal:`, blank-deletion (`==>`), `\\` escaping, and `-DryRun` usage.
 - `.gitignore` — Excludes `rules.txt` and `*.local.txt` so target scrub strings are never committed.
 - `README.md` / `.gitattributes` / `LICENSE` — Mode guide, safety pipeline, team/complex repo notes (`refs/pull/*`, GPG, rotation), CLI reference, local sync warning, auth & `GH006` troubleshooting, and MIT license.

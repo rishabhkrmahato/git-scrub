@@ -10,7 +10,7 @@
   <p>
     <img src="https://img.shields.io/badge/PowerShell-5.1_%26_7+-5391FE?style=flat-square&logo=powershell&logoColor=white" alt="PowerShell 5.1 & 7+" />
     <img src="https://img.shields.io/badge/Platform-Windows-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows" />
-    <img src="https://img.shields.io/badge/Engine-git--filter--repo-D4AF6A?style=flat-square&logo=git&logoColor=070708" alt="git-filter-repo" />
+    <img src="https://img.shields.io/badge/Engine-git--filter--repo-D5A848?style=flat-square&logo=git&logoColor=070708" alt="git-filter-repo" />
     <img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square" alt="MIT License" />
   </p>
 </div>
